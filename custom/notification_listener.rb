@@ -1,22 +1,70 @@
-# v1.12 — NotificationListener: conversation_created notifica apenas administradores.
-# Agentes comuns só são notificados via conversation_assignment quando a conversa
-# for atribuída a eles, evitando acesso a conversas não atribuídas pelo sino 🔔.
+# Base: upstream v4.20.3-fazer-ai.156.
+# Customização: notificações de "conversa criada" (conversation_created e conversation_bot_handoff)
+# vão apenas para administradores da conta — agentes comuns são notificados via
+# conversation_assignment quando a conversa for atribuída a eles (ou por menção/mensagem
+# nova como participante). Se a conta tem "Agentes veem todas as conversas", volta ao
+# comportamento upstream (todos os membros da inbox).
 class NotificationListener < BaseListener
-  def conversation_created(event)
-    conversation, account = extract_conversation_and_account(event, 'conversation')
-    agent_see_all = (account.custom_attributes || {})['agent_see_all_conversations'] == true
+  def conversation_bot_handoff(event)
+    conversation, account = extract_conversation_and_account(event)
+    return if conversation.pending?
 
-    # Notifica administradores sempre; notifica agentes se a conta permite visibilidade total
-    recipients = agent_see_all ? account.users : account.users.joins(:account_users).where(account_users: { role: :administrator })
-
-    recipients.each do |user|
+    conversation_creation_recipients(conversation, account).each do |agent|
       NotificationBuilder.new(
         notification_type: 'conversation_creation',
-        user: user,
-        conversation: conversation
+        user: agent,
+        account: account,
+        primary_actor: conversation
       ).perform
     end
   end
-end
 
-NotificationListener.prepend_mod_with('NotificationListener')
+  def conversation_created(event)
+    conversation, account = extract_conversation_and_account(event)
+    return if conversation.pending?
+
+    conversation_creation_recipients(conversation, account).each do |agent|
+      NotificationBuilder.new(
+        notification_type: 'conversation_creation',
+        user: agent,
+        account: account,
+        primary_actor: conversation
+      ).perform
+    end
+  end
+
+  def assignee_changed(event)
+    conversation, account = extract_conversation_and_account(event)
+    assignee = conversation.assignee
+
+    # NOTE:  The issue was that when a team change results in an assignee being set to nil,
+    # the system was still trying to create a notification about the assignment change,
+    # but there was no assignee to notify, causing potential issues in the notification system.
+    # We need to debug this properly, but for now no need to pollute the jobs
+    return if assignee.blank?
+    return if event.data[:notifiable_assignee_change].blank?
+    return if conversation.pending?
+
+    NotificationBuilder.new(
+      notification_type: 'conversation_assignment',
+      user: assignee,
+      account: account,
+      primary_actor: conversation
+    ).perform
+  end
+
+  def message_created(event)
+    message = extract_message_and_account(event)[0]
+
+    Messages::MentionService.new(message: message).perform
+    Messages::NewMessageNotificationService.new(message: message).perform
+  end
+
+  private
+
+  def conversation_creation_recipients(conversation, account)
+    return conversation.inbox.members if (account.custom_attributes || {})['agent_see_all_conversations'] == true
+
+    account.users.where(account_users: { role: :administrator })
+  end
+end
